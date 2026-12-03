@@ -23,14 +23,14 @@ concurrency:
 jobs:
   release:
     name: Testen, packen und auf GitHub + CurseForge veröffentlichen
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Release-Tag samt Git-Historie auschecken
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
@@ -60,81 +60,21 @@ jobs:
             lua5.1 "$test"
           done
 
+      - name: Release-Notes-Generator testen
+        shell: bash
+        run: python3 -m unittest discover -s tests -p 'test_release_notes.py' -v
+
       - name: Installations-ZIP und Prüfsumme bauen
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/build_release.py --tag "$RELEASE_TAG"
 
-      - name: Release Notes aus relevanten Commit-Nachrichten erstellen
+      - name: Vollständiges Changelog aus Commits und CHANGELOG.md erstellen
         shell: bash
         run: |
           set -euo pipefail
-          PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v*' "${RELEASE_TAG}^" 2>/dev/null || true)"
-          if [[ -n "$PREVIOUS_TAG" ]]; then
-            export CHANGELOG_RANGE="${PREVIOUS_TAG}..${RELEASE_TAG}"
-            echo "Änderungen seit ${PREVIOUS_TAG}"
-          else
-            export CHANGELOG_RANGE="$RELEASE_TAG"
-            echo "Erster Release-Tag; werte die gesamte Historie bis ${RELEASE_TAG} aus"
-          fi
-
-          python3 - <<'PY'
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-
-          tag = os.environ['RELEASE_TAG']
-          revision_range = os.environ['CHANGELOG_RANGE']
-          subjects = subprocess.check_output(
-              ['git', 'log', '--no-merges', '--format=%s', revision_range],
-              text=True,
-          ).splitlines()
-
-          # Nur nutzerrelevante Conventional Commits veröffentlichen.
-          # refactor, test, chore, docs, ci, build und style werden ignoriert.
-          sections = [
-              ('feat', 'New Features'),
-              ('fix', 'Bug Fixes'),
-              ('perf', 'Performance'),
-              ('security', 'Security'),
-              ('revert', 'Reverts'),
-          ]
-          entries = {kind: [] for kind, _ in sections}
-          expression = re.compile(
-              r'^(feat|fix|perf|security|revert)(?:\(([^)]+)\))?(!)?:\s*(.+)$',
-              re.IGNORECASE,
-          )
-
-          for subject in subjects:
-              match = expression.match(subject.strip())
-              if not match:
-                  continue
-              kind, scope, breaking, description = match.groups()
-              kind = kind.lower()
-              description = description.strip().replace('\\', '\\\\')
-              if scope:
-                  description = f'**{scope}:** {description}'
-              if breaking:
-                  description = f'**BREAKING:** {description}'
-              line = f'- {description}'
-              if line not in entries[kind]:
-                  entries[kind].append(line)
-
-          lines = [f'# BagCleaner {tag} – WoW Forever', '']
-          count = 0
-          for kind, heading in sections:
-              if entries[kind]:
-                  lines.extend([f'## {heading}', '', *entries[kind], ''])
-                  count += len(entries[kind])
-          if count == 0:
-              lines.extend(['No user-facing changes recorded using Conventional Commits.', ''])
-
-          path = Path('dist/release-notes.md')
-          path.write_text('\n'.join(lines).rstrip() + '\n', encoding='utf-8')
-          print(path.read_text(encoding='utf-8'))
-          PY
+          python3 scripts/generate_release_notes.py --tag "$RELEASE_TAG" --output dist/release-notes.md
 
       - name: GitHub Release erstellen oder Dateien ergänzen
         shell: bash
@@ -177,12 +117,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Ein bereits erfolgreich veröffentlichter Tag wird nicht erneut hochgeladen.
-          if gh release view "$RELEASE_TAG" --json body --jq '.body' \
-            | grep -q '<!-- curseforge-file-id:'; then
-            echo "CurseForge für $RELEASE_TAG bereits veröffentlicht; überspringe Upload."
-            exit 0
-          fi
+          # Preserve the ID of an existing CurseForge upload. A retry should
+          # update changed notes, NOT publish a duplicate package.
+          gh release view "$RELEASE_TAG" --json body --jq '.body' > dist/github-release-body.md
+          existing_file_id="$(grep -oE '<!-- curseforge-file-id:[0-9]+ -->' \
+            dist/github-release-body.md | head -n 1 | grep -oE '[0-9]+' || true)"
 
           : "${CF_API_TOKEN:?GitHub Secret CURSEFORGE_API_TOKEN fehlt}"
           : "${CF_PROJECT_ID:?GitHub Variable CURSEFORGE_PROJECT_ID fehlt}"
@@ -190,6 +129,33 @@ jobs:
 
           jq -e 'type == "array" and length > 0 and all(.[]; type == "number" and . > 0)' \
             <<< "$CF_GAME_VERSION_IDS" >/dev/null
+
+          if [[ -n "$existing_file_id" ]]; then
+            old_notes="$(sed -E '/<!-- curseforge-file-id:[0-9]+ -->/d' dist/github-release-body.md)"
+            new_notes="$(cat dist/release-notes.md)"
+            if [[ "$old_notes" == "$new_notes" ]]; then
+              echo "CurseForge $existing_file_id already has the current notes; skipping."
+              exit 0
+            fi
+            echo "Updating changelog on existing CurseForge file $existing_file_id"
+            metadata="$(jq -nc \
+              --arg changelog "$new_notes" \
+              --argjson fileID "$existing_file_id" \
+              '{fileID: $fileID, changelog: $changelog, changelogType: "markdown"}')"
+            curl --fail-with-body --show-error --silent \
+              -H "X-Api-Token: $CF_API_TOKEN" \
+              --form-string "metadata=$metadata" \
+              -o dist/curseforge-update-response.json \
+              "https://wow.curseforge.com/api/projects/${CF_PROJECT_ID}/update-file"
+            updated_id="$(jq -er '.id | select(type == "number" and . > 0)' dist/curseforge-update-response.json)"
+            if [[ "$updated_id" != "$existing_file_id" ]]; then
+              echo "Unexpected CurseForge file ID: $updated_id" >&2
+              exit 1
+            fi
+            printf '\n<!-- curseforge-file-id:%s -->\n' "$existing_file_id" >> dist/release-notes.md
+            gh release edit "$RELEASE_TAG" --notes-file dist/release-notes.md
+            exit 0
+          fi
 
           shopt -s nullglob
           zips=(dist/BagCleaner_v*_Forever.zip)

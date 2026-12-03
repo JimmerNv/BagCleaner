@@ -28,6 +28,9 @@ jobs:
             echo "--- $test ---"
             lua5.1 "$test"
           done
+      - name: Release-Notes-Generator testen
+        run: python3 -m unittest discover -s tests -p 'test_release_notes.py' -v
+
       - name: ZIP lokal testweise erstellen
         run: python3 scripts/build_release.py
       - name: Inhalt des Installationspakets kontrollieren

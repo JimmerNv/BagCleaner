@@ -9,7 +9,7 @@ This file defines the standing rules for AI coding agents working in this reposi
 - **Only supported game:** **World of Warcraft Forever (WoW Forever)**
 - **Primary language:** Lua, following the Lua version and API supported by the actual Forever client.
 - **No support for retail WoW, Classic Era, original Wrath of the Lich King 3.3.5a, or other private servers is requested.** Do not add compatibility layers, old API shims, assumptions, instructions, or release targets for those clients unless the maintainer explicitly asks.
-- The checked-in `.toc` currently declares `## Interface: 16001` and `## Version: 1.4.1`. These values describe the checked-in baseline, **not guaranteed future client/version values**. Verify actual Forever client/API requirements when updating them; do not blindly bump the Interface field.
+- The checked-in `.toc` currently declares `## Interface: 16001` and `## Version: 1.4.11`. These values describe the checked-in baseline, **not guaranteed future client/version values**. Verify actual Forever client/API requirements when updating them; do not blindly bump the Interface field.
 - Never rename `BagCleaner` to `BackCleaner` inside WoW-installable files. The distinction is intentional.
 
 **If the maintainer says “WoW”, “the game”, “client”, or “addon” anywhere in this project, interpret that as WoW Forever by default.** Do not repeatedly ask which WoW edition is meant.
@@ -43,16 +43,20 @@ Do not infer that a feature is present solely because it was requested, appears 
 
 ### Protection, hidden items, and confirmation
 
-- White items are globally protected by default, with a user-controlled setting to turn that protection off.
+- **White-quality items are not protected by default.** The optional global protection checkbox defaults to off. When migrating from historical SavedVariables, reset the old globally enabled default once; keep explicit Hide/Protect item-ID rules intact. A user enabling global protection after migration must retain that preference.
 - Preserve independent, persistent item-ID rules:
   - **Hide:** omit the item from BagCleaner's list **and automatic cleanup selection**.
   - **Protect (blacklist):** keep the item visible but prevent BagCleaner deletion.
   - **Hide + Protect:** apply both rules independently.
 - Context menu on a BagCleaner list row (right-click): **Hide**, **Protect**, **Hide + Protect**; provide management to undo either rule.
-- Support the configurable quick-blacklist modifier shortcut (currently default **Ctrl + Shift + Left Click**) **only within BagCleaner's own item list**, unless a future task explicitly requests broader behavior. Do not interfere with ElvUI's or Blizzard's native inventory click actions.
-- Keep the **confirmation checkbox** user-configurable; default enabled. Disabling BagCleaner's confirmation must not bypass client-provided dialogs, protected actions, or safety checks.
+- Do not implement a left-click quick-blacklist shortcut: **the per-item Delete button must only attempt to delete**, and Hide/Protect is exclusively accessible by right-click context menu. Clicking the remainder of a list row must not change item protection. Do not interfere with ElvUI or Blizzard inventory click actions.
+- Keep the **confirmation checkbox** user-configurable; default disabled (extra confirmation is opt-in). Disabling BagCleaner's confirmation must not bypass client-provided dialogs, protected actions, or safety checks.
+- Prefer `C_Item.DeleteItem(itemGUID)` when supported by the actual WoW Forever client, because it avoids placing items on the cursor. However, the protected API may still be blocked; verify the inventory before counting success. Fall back only if the GUID method is unavailable, and restore cursor-held items when deletion fails. NEVER infer success solely from `pcall()` returning true.
 - Never delete a newly changed/moved item because a slot was reused. Validate the current bag, slot, item identity, quantity, quality, price, and protection before deletion; abort safely on mismatch.
 - Respect WoW Forever's actual secure/protected-action restrictions. **Do not try to bypass them with timers, automation, taint, macro exploits, or fabricated user clicks.** If one click per stack is required, implement and document that limitation honestly.
+- A normal Clean click should not raise an extra BagCleaner confirmation by default; keep the confirmation optional and preserve opt-ins after migration. Selection can be prepared during combat, but a protected deletion must not be attempted there.
+- Never add custom entries to Blizzard's `StaticPopupDialogs` registry or call `StaticPopup_Show` for BagCleaner confirmations. This caused confirmed popup-table taint in v1.4.1 and may block guild bank purchases, item right-click/use, and logout. Use only addon-owned UI confirmation frames, fail closed, and preserve one hardware click per deletion. Add regression tests that reject introducing protected popup registry references.
+- Never hook or modify protected Auction House, Guild Bank, or native bag item click handlers for cleanup features. If a report concerns a protected function, inspect the full taint log and distinguish other addons' attribution instead of guessing.
 - Avoid unexpected destructive side effects. Do not create new unattended auto-delete behavior without explicit maintainer approval.
 
 ### User interface and integrations
@@ -62,7 +66,7 @@ Do not infer that a feature is present solely because it was requested, appears 
 - Provide a side panel docked next to the bag frame (prefer left, fall back when space is insufficient), with a clear **Delete** action on each deletable row, separately displayed stack quantity and stack total price, and a visible protected state.
 - In standalone mode, provide a real opaque/dark background and frame border, not floating text over the game world.
 - Provide a minimap/standalone access path; Titan Panel support is optional and must degrade gracefully when absent.
-- Keep settings directly accessible from the bag UI, including **automatic panel opening**, **global white-item protection**, **delete confirmation**, **saved desired free-slot count**, **quick-blacklist shortcut**, and hide/protect rule management.
+- Keep settings directly accessible from the bag UI, including **automatic panel opening**, **global white-item protection**, **delete confirmation**, **saved desired free-slot count**, and hide/protect rule management.
 - Do not reuse ambiguous short labels such as `BC` (which conflicts with other in-game functions); use **Clean** or **BagCleaner**.
 - Do not patch or overwrite ElvUI/Titan source files. Use additive integration that fails safely when optional addons or internal frames are missing.
 - Maintain addon-list categorization under **Bags / Taschen**, not Miscellaneous.
@@ -73,7 +77,7 @@ Check `Core.lua` before documenting commands or changing their behavior. The bas
 
 - Changes must not silently break established slash commands.
 - Store user preferences and item-ID rules using the existing saved-variable schema (currently `BagCleanerDB`); handle absent/older data defensively.
-- Preserve existing saved settings across updates. Introduce migrations for breaking schema changes and test them.
+- Preserve saved item-level protection and hidden rules across updates. The v1.4.7 one-time migration intentionally disables a legacy global `protectWhite` default (which older releases persisted as `true`); test both the migration and persistence of later opt-in changes.
 
 ## 4. Code quality and verification
 
@@ -101,15 +105,10 @@ The maintainer wants **one tag-driven release flow** that builds a single instal
 - Keep ordinary pushes and pull requests for CI/testing. Use tags of the form `vMAJOR.MINOR.PATCH` (optionally a prerelease suffix) to trigger official releases.
 - A release tag must match the version declared by `BagCleaner/BagCleaner.toc`. `scripts/build_release.py --tag "$RELEASE_TAG"` already validates this.
 - Use the existing build as the single source for the ZIP and its SHA-256 checksum; do not maintain separate ad hoc CurseForge packaging.
-- Generate player-facing **English Markdown release notes from Conventional Commit subjects since the preceding release tag**. Fetch complete Git history for this calculation.
-- Include these Conventional Commit types in player-facing notes:
-  - `feat` → **New Features**
-  - `fix` → **Bug Fixes**
-  - `perf` → **Performance**
-  - `security` → **Security**
-  - `revert` → **Reverts**
-- Exclude internal-only types from the public changelog by default: `refactor`, `test`, `ci`, `chore`, `docs`, `build`, `style`. **Do not automatically publish refactor commits as user-facing changes.** If a refactor has visible effects, describe those effects in a separate `feat:` or `fix:` commit.
-- Use one identical filtered changelog in GitHub and CurseForge. Handle the first release (no prior tag) and releases with no player-facing changes gracefully.
+- Generate **complete English Markdown release notes** from **all commits** since the previous release tag, including subjects and complete bodies; do not filter out `test`, `docs`, `ci`, `build`, `refactor`, or `chore`.
+- Include the matching current-version section of `BagCleaner/CHANGELOG.md` (or its Git diff since the preceding tag if no version section exists).
+- Use **one identical Markdown changelog** in GitHub Releases and the CurseForge file metadata. Existing CurseForge file metadata can be updated via `update-file` when notes change, without re-uploading the ZIP.
+- Fetch complete Git history for accurate tag comparisons. Preserve all commit categories, including internal changes, because the maintainer explicitly requests a complete record.
 - Respect semver/prerelease naming: stable tag → release, `-beta`/`-rc` → beta, `-alpha` → alpha (where supported by the publishing API).
 - Keep workflows safe to retry; avoid publishing duplicate CurseForge files for the same version, and do not overwrite unrelated release assets.
 - Do **not** create tags, publish releases, push commits, or upload to CurseForge unless the maintainer explicitly asks you to do so.
@@ -180,28 +179,11 @@ The maintainer wants **one tag-driven release flow** that builds a single instal
 9. **Do not create commits, push, tag, or publish** unless specifically asked. Ordinarily **propose the complete commit message for copying**; if explicitly authorized to commit, use the same conventions.
 10. If work includes independent changes with different intents (e.g., a new feature plus an unrelated build fix), **recommend separate logical commits** rather than hiding everything under `chore:`.
 
-### 7.2 Approved types and public release-note policy
+### 7.2 Approved types and complete release-note policy
 
-| Type | Intended purpose | Included in player-facing GitHub/CurseForge release notes? |
-| --- | --- | --- |
-| `feat` | New functionality or player-visible improvements | **Yes — New Features** |
-| `fix` | Correct broken behavior or a user-visible issue | **Yes — Bug Fixes** |
-| `perf` | Improve performance | **Yes — Performance** |
-| `security` | Improve security or prevent risky user-facing behavior | **Yes — Security** |
-| `revert` | Revert a previously shipped behavior | **Yes — Reverts** |
-| `refactor` | Internal reorganization with **no** behavior change | **No** |
-| `test` | Test coverage, mocks, fixtures, test infrastructure | **No** |
-| `docs` | README, instructions, screenshots, comments only | **No** |
-| `ci` | GitHub Actions, deployment workflow, automation | **No** |
-| `build` | Packaging/build tooling without user-facing changes | **No** |
-| `chore` | Maintenance, dependency housekeeping, repository administration | **No** |
-| `style` | Formatting or style-only source changes | **No** |
+Keep Conventional Commit types semantically accurate: `feat`, `fix`, `perf`, `security`, `revert`, `refactor`, `test`, `ci`, `chore`, `docs`, `build`, and `style`. Do not mislabel internal work as a player-facing change merely to get it into the release notes.
 
-Choose the **most semantically accurate type**, not the one that merely creates a public changelog entry. A `fix(ui)` that corrects a missing Delete button is player-facing, even if implemented by rewriting internals; a `refactor(core)` that changes no behavior stays internal.
-
-A change can have **a player-facing feature and internal refactoring in the same task**. Prefer separate commits when practical. If only one logical commit is appropriate, choose the primary purpose and give a detailed body; do **not** pretend a refactor by itself is a new feature. If a refactor introduces a real behavior change, use `feat:` or `fix:` for that change and document the behavior explicitly.
-
-**Changelog implications:** The release automation is intended to parse the commit type, ignore the non-public types above, and use the remaining **English** messages since the prior version tag for both GitHub and CurseForge. Do not assume the currently checked-in workflow already implements that filter—verify it before reporting a release workflow as ready. For breaking behavior, ensure the release notes clearly mention it even if its Conventional Commit has special punctuation (`!`).
+**Every commit type now appears in GitHub/CurseForge release notes**, with its complete subject and body. The sections are grouped by type for clarity; this includes internal tests, automation, and documentation. `BagCleaner/CHANGELOG.md` contributes the current version's manually maintained release section. The pipeline no longer filters commit bodies or internal-only types.
 
 ### 7.3 Scopes to use consistently
 
@@ -226,12 +208,12 @@ Prefer one precise scope. Do not create a new scope for every file name. It is v
 **Player-visible feature:**
 
 ```text
-feat(rules): add configurable quick-blacklist shortcut
+feat(rules): improve item-level hide and protection management
 
-- Allow players to select a modifier-click shortcut for protected items.
-- Keep the shortcut limited to BagCleaner's list to preserve native bag clicks.
-- Persist the selected shortcut in existing saved variables.
-- Document the new control in the settings and usage guide.
+- Add a right-click context menu for Hide, Protect, and Hide + Protect.
+- Keep left-click Delete independent of blacklist and protection handlers.
+- Persist item-ID rules without changing native bag click behavior.
+- Document the right-click controls in the settings and usage guide.
 ```
 
 **Player-visible bug fix:**
@@ -245,7 +227,7 @@ fix(ui): restore standalone cleanup panel background
 - Add regression coverage for standalone panel initialization.
 ```
 
-**Internal refactor — intentionally excluded from release notes:**
+**Internal refactor — now included in the complete release history:**
 
 ```text
 refactor(core): centralize inventory candidate filtering
@@ -256,14 +238,14 @@ refactor(core): centralize inventory candidate filtering
 - Keep slash commands, saved-variable keys, and user-visible behavior unchanged.
 ```
 
-**CI/release maintenance — intentionally excluded from release notes:**
+**CI/release maintenance — now included in the complete release history:**
 
 ```text
 ci(release): publish versioned addon archives to CurseForge
 
 - Extend the tag-triggered workflow to reuse the existing release ZIP.
 - Read CurseForge project settings from repository variables and secrets.
-- Upload the same package and filtered changelog used by GitHub Releases.
+- Upload the same package and complete changelog used by GitHub Releases.
 - Fail clearly when required deployment configuration is missing.
 - Avoid exposing the CurseForge token in workflow logs.
 ```

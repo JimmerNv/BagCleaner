@@ -1,3 +1,30 @@
+## 1.4.12 – WoW Forever
+
+- Publish complete release notes to GitHub Releases and CurseForge: include all commits (including merges), their types and full descriptions since the preceding tag.
+- Include the current version entry from `BagCleaner/CHANGELOG.md` in the published release notes.
+- Allow safe changelog-only updates for already uploaded CurseForge files without creating duplicate release archives.
+- Add automated release-note regression tests to regular CI and tag-triggered releases.
+- No changes to BagCleaner gameplay, item deletion, protection rules, or saved variables.
+
+## 1.4.11 – WoW Forever
+
+- Fix BagCleaner options reopening automatically when the ElvUI bag-holder menu is shown after the user has opened settings once.
+- Decouple ElvUI bag-holder `OnShow`/`OnHide` callbacks from the BagCleaner settings window; only the small Clean launcher follows the holder's visibility.
+- Keep settings accessible exclusively through explicit actions, including right-click on a Clean launcher, the Options button, and `/clean settings`.
+- Respect the existing "automatically open with bags" preference only for the cleanup list, not the options dialog.
+- Add UI regression tests covering first open, repeated bag-holder toggles, user-opened settings, bag reopen, and holder frames that are already visible during initialization.
+- Preserve deletion behavior, existing white-item defaults, protection rules, ElvUI, Titan Panel, and standalone integration.
+
+## 1.4.10 – WoW Forever
+
+- Fix cleanup occasionally leaving an item on the cursor when `DeleteCursorItem()` was silently blocked by the WoW Forever client.
+- Prefer the native GUID-based `C_Item.DeleteItem()` path when available to avoid picking up items at all; retain a guarded legacy cursor fallback.
+- Treat a successful Lua API invocation as a *request*, not as proof that the item was removed; verify inventory changes before advancing the cleanup queue.
+- Keep requested cleanup selections paused during combat instead of silently abandoning them; a new click is required after combat.
+- Make BagCleaner's additional confirmation opt-in by default and migrate the old default once to reduce unnecessary dialogs. Client-native confirmations, if required, are not suppressed.
+- Preserve the required one-real-click-per-stack limit on Forever 1.60.1. No timers or simulated input attempt to bypass protected deletion APIs.
+- Preserve manually protected and hidden items, quest exclusions, and ascending total-stack vendor-value prioritization.
+
 ## 1.4.9 – WoW Forever
 
 - Fix the headless UI test suite to match BagCleaner 1.4.5–1.4.8 behavior.

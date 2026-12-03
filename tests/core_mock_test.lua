@@ -17,6 +17,7 @@ local function reset()
   for k in pairs(quest) do quest[k]=nil end
   t=0;popup=nil;cursor=nil;BC.job=nil;BC.pending=nil
   BC.db.protectWhite=true
+  BC.db.confirmDelete=true
   BC.db.sortBy='stack'
 end
 function CreateFrame() return { RegisterEvent=function() end, SetScript=function() end } end
@@ -76,6 +77,26 @@ DEFAULT_CHAT_FRAME={AddMessage=function(_,m) notices[#notices+1]=m end}
 YES='Yes';NO='No'
 assert(loadfile('Core.lua'))('BagCleaner',BC)
 BC:InitDB()
+assert(BC.db.protectWhite == false, 'white items are not protected by default')
+assert(BC.db.whiteProtectionDefaultMigrated == true, 'initial settings migration marker')
+assert(BC.db.confirmDelete == false and BC.db.singleClickCleanupMigrated == true,
+  'default avoids an extra confirmation dialog')
+-- Existing account data from pre-1.4.7 must not keep the old automatic guard.
+BagCleanerDB.protectWhite = true
+BagCleanerDB.whiteProtectionDefaultMigrated = nil
+BagCleanerDB.blacklist = {['98760'] = 'saved rule'}
+BagCleanerDB.hidden = {['98761'] = 'saved hidden item'}
+BC:InitDB()
+assert(BC.db.protectWhite == false, 'legacy white protection default migrated off')
+assert(BC.db.blacklist['98760'] and BC.db.hidden['98761'], 'explicit user rules preserved')
+BC.db.protectWhite = true
+BC.db.confirmDelete = true
+BC:InitDB()
+assert(BC.db.protectWhite == true, 'manual opt-in persists after first migration')
+assert(BC.db.confirmDelete == true, 'manual confirmation opt-in persists')
+BC.db.protectWhite = false
+BC.db.blacklist = {}
+BC.db.hidden = {}
 reset()
 item(0,1,101,0,1,15,'cheap')
 item(0,2,102,0,20,8,'bulkCheapEach') -- 160 total
@@ -94,6 +115,29 @@ assert(bags[0][1]==nil and bags[0][3], "only one stack per actual click")
 BC:HardwareDeleteNext(); tick(1)
 assert(bags[0][1]==nil and bags[0][3]==nil and bags[0][2] and bags[0][4] and bags[0][5],'correct stacks deleted')
 assert(not BC.job,'queue finishes')
+-- New default: white items are eligible, and cheaper whites take priority.
+reset()
+BC.db.protectWhite=false
+item(0,1,141,1,1,1,'defaultWhite')
+item(0,2,142,0,1,10,'grey')
+assert(BC:Scan()[1].id==141 and not BC:Scan()[1].protected,
+  'ordinary white item is deletable with default protection off')
+BC:Cleanup(1)
+assert(BC.pending and BC.pending.items[1].id==141,
+  'automatic selection includes ordinary white items when protection is off')
+accept();tick(1)
+assert(bags[0][1]==nil, 'ordinary white stack deleted on confirmation and click')
+-- Rapid next-click regression: a second real click must advance the queue
+-- even when the throttled OnUpdate/JobTick callback has not run yet.
+reset()
+item(0,1,121,0,1,5,'firstFast')
+item(0,2,122,0,1,6,'secondFast')
+BC:Cleanup(2);accept()
+assert(bags[0][1]==nil and bags[0][2]~=nil,'confirmation deletes first immediately')
+BC:HardwareDeleteNext()
+assert(bags[0][2]==nil,'next click advances observed deletion without waiting for OnUpdate')
+tick(1)
+assert(not BC.job,'fast batch finishes')
 reset()
 item(0,1,201,1,1,1,'white')
 item(0,2,202,0,1,25,'gray')

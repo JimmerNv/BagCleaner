@@ -541,16 +541,21 @@ function BC:SetupElvUI(frame)
         Tip(menuButton, {"BagCleaner: links Liste, rechts Einstellungen"})
         self.elvMenuButton = menuButton
         menuButton:Hide()
+        -- ElvUI's bag-holder menu is not BagCleaner's options launcher. Opening
+        -- or closing it must only control the visibility of the Clean button;
+        -- options are shown exclusively through an explicit user action.
         holder:HookScript("OnShow", function()
-            -- The requested checkboxes become visible alongside ElvUI's small bag menu.
-            BC:ShowOptions(holder)
-            if BC.elvMenuButton then BC.elvMenuButton:Show() end
+            if BC.elvMenuHolder == holder and frame:IsShown() and BC.elvMenuButton then
+                BC.elvMenuButton:Show()
+            end
         end)
         holder:HookScript("OnHide", function()
-            if BC.options then BC.options:Hide() end
-            if BC.elvMenuButton then BC.elvMenuButton:Hide() end
+            if BC.elvMenuHolder == holder and BC.elvMenuButton then
+                BC.elvMenuButton:Hide()
+            end
         end)
-        if holder:IsShown() then self:ShowOptions(holder) end
+        -- Support frames whose holder was already open before integration.
+        if holder:IsShown() and frame:IsShown() then menuButton:Show() end
     end
 end
 
@@ -651,10 +656,13 @@ function BC:RefreshUI()
     panel.sortButton.text:SetText("Gesamtwert aufsteigend")
     local job = self.job
     if job then
+        local combat = type(InCombatLockdown) == "function" and InCombatLockdown()
         panel.status:SetText("Gelöscht: " .. job.done .. "/" .. #job.items ..
-            (job.waiting and " (warte auf Inventar)" or " (nächster Klick)"))
-        panel.run.text:SetText(job.waiting and "Bitte warten" or "Nächsten löschen")
-        if job.waiting then panel.run:Disable() else panel.run:Enable() end
+            (combat and " (im Kampf pausiert)" or
+              (job.waiting and " (warte auf Inventar)" or " (nächster Klick)")))
+        panel.run.text:SetText(combat and "Im Kampf pausiert" or
+            (job.waiting and "Bitte warten" or "Weiter löschen"))
+        if job.waiting or combat then panel.run:Disable() else panel.run:Enable() end
     else
         panel.status:SetText((self.db.confirmDelete and "Bestätigung AN" or "Bestätigung AUS") ..
             (self.db.protectWhite and "  |  Weiß geschützt" or "  |  Weiß frei, außer Blacklist"))
@@ -787,7 +795,7 @@ function BC:MakePanel()
         BC:Cleanup(nil, true)
         if BC.job then BC:HardwareDeleteNext() end
     end)
-    Tip(runAll, {"Alle geeigneten Stapel auswählen", "Zum Löschen ist bei Forever je Stapel ein Klick nötig."})
+    Tip(runAll, {"Alle geeigneten Stapel auswählen", "WoW Forever erlaubt nur einen gelöschten Stapel pro Klick."})
     panel.run = run
     panel.runAll = runAll
     panel.amount = amount

@@ -1,4 +1,4 @@
--- BagCleaner 1.4.7 - WoW Forever 1.60.1 (Lua 5.1)
+-- BagCleaner 1.4.10 - WoW Forever 1.60.1 (Lua 5.1)
 -- Standalone by default, with an automatic ElvUI bags integration.
 local addonName, BC = ...
 _G.BagCleaner = BC
@@ -7,7 +7,7 @@ local floor, max, min = math.floor, math.max, math.min
 local format = string.format
 local insert, sort = table.insert, table.sort
 local unpack = unpack
-local DEFAULTS = { autoOpen = false, protectWhite = false, confirmDelete = true, lastSlots = 3, sortBy = "stack", blacklistShortcut = "CTRL-SHIFT" }
+local DEFAULTS = { autoOpen = false, protectWhite = false, confirmDelete = false, lastSlots = 3, sortBy = "stack", blacklistShortcut = "CTRL-SHIFT" }
 local eventFrame = CreateFrame("Frame")
 BC.frame = eventFrame
 BC.items = {}
@@ -35,6 +35,13 @@ function BC:InitDB()
     if BagCleanerDB.whiteProtectionDefaultMigrated ~= true then
         BagCleanerDB.protectWhite = false
         BagCleanerDB.whiteProtectionDefaultMigrated = true
+    end
+    -- Explicit Clean/Free Slots is the user confirmation. Avoid showing a second
+    -- addon-owned dialog by default (including existing old-default installs).
+    -- Users can opt back into confirmation and keep that choice afterwards.
+    if BagCleanerDB.singleClickCleanupMigrated ~= true then
+        BagCleanerDB.confirmDelete = false
+        BagCleanerDB.singleClickCleanupMigrated = true
     end
     -- Previous builds allowed unit-price sorting. Always prioritize the total
     -- vendor value of one stack; migrate previous account settings as well.
@@ -219,6 +226,23 @@ function BC:ItemRulesChanged()
     if self.RefreshBlacklist then self:RefreshBlacklist() end
 end
 
+-- Forever supports deleting an item by GUID without ever picking it up.
+-- All GUID calls are guarded: some client builds or mocks lack this API.
+function BC:GetSlotGUID(bag, slot)
+    if type(InCombatLockdown) == "function" and InCombatLockdown() then return nil end
+    if not (C_Item and type(C_Item.GetItemGUID) == "function"
+        and ItemLocation and type(ItemLocation.CreateFromBagAndSlot) == "function") then
+        return nil
+    end
+    local ok, guid = pcall(function()
+        local location = ItemLocation:CreateFromBagAndSlot(bag, slot)
+        if not location then return nil end
+        return C_Item.GetItemGUID(location)
+    end)
+    if ok and type(guid) == "string" and guid ~= "" then return guid end
+    return nil
+end
+
 function BC:ReadSlot(bag, slot)
     local icon, count, locked, quality, link = self:ContainerInfo(bag, slot)
     if not icon or locked then return nil end
@@ -258,7 +282,7 @@ function BC:ReadSlot(bag, slot)
     return {
         bag = bag, slot = slot, id = id, link = link, name = name,
         quality = quality, count = count, icon = icon or itemTexture,
-        unit = vendorValue, total = count * vendorValue,
+        guid = self:GetSlotGUID(bag, slot), unit = vendorValue, total = count * vendorValue,
         protected = protected, blacklisted = blacklisted,
     }
 end
@@ -322,13 +346,16 @@ function BC:RawSlotStillMatches(expected)
     if not icon then return false end
     link = link or self:GetLink(expected.bag, expected.slot)
     local id = self:GetItemID(expected.bag, expected.slot, link)
-    return id == expected.id and count == expected.count and link == expected.link
+    if id ~= expected.id or count ~= expected.count or link ~= expected.link then return false end
+    if expected.guid and self:GetSlotGUID(expected.bag, expected.slot) ~= expected.guid then return false end
+    return true
 end
 
 function BC:SameSlot(expected, actual)
     return actual and actual.id == expected.id and actual.count == expected.count and
         actual.link == expected.link and actual.unit == expected.unit and
-        actual.quality == expected.quality and not actual.protected
+        actual.quality == expected.quality and
+        (not expected.guid or actual.guid == expected.guid) and not actual.protected
 end
 
 local function CursorInfo()
@@ -343,9 +370,8 @@ function BC:DeleteSelected(items, allowClosed)
     if self.job then self.Print("Es läuft bereits ein Löschvorgang."); return end
     if self.pending then self.Print("Es wartet bereits eine Löschbestätigung."); return end
     if not CursorEmpty() then self.Print("Zuerst den Mauszeiger leeren (Gegenstand ablegen)."); return end
-    if type(InCombatLockdown) == "function" and InCombatLockdown() then
-        self.Print("Bitte außerhalb des Kampfes aufräumen."); return
-    end
+    -- Preview and queue selection are harmless in combat. Deleting still
+    -- requires a later real click when the client permits protected actions.
     if not items or #items == 0 then self.Print("Keine löschbaren Gegenstände gefunden."); return end
     local total, preview = 0, {}
     for i, item in ipairs(items) do
@@ -361,9 +387,10 @@ function BC:DeleteSelected(items, allowClosed)
     if #items > 5 then insert(preview, "... und " .. (#items - 5) .. " weitere Stapel") end
     self.pending = { items = items, total = total, allowClosed = allowClosed and true or false }
     if self.db.confirmDelete == false then
-        -- Opt-out skips BagCleaner's confirmation. Deletion still requires a click.
+        -- This was already an explicit user click on Clean/Free Slots.
+        -- No separate addon-owned popup is needed; the UI callback can
+        -- immediately use this same click for the first eligible item.
         self:AcceptPending()
-        self.Print("Auswahl vorbereitet. Im Taschenfenster auf 'Jetzt löschen' klicken.")
         return
     end
     -- Do not register custom dialogs in Blizzard's global popup registry.
@@ -447,9 +474,6 @@ function BC:AcceptPending()
     if not request then return end
     if self.job then self.Print("Es läuft bereits ein Löschvorgang."); return end
     if not CursorEmpty() then self.Print("Mauszeiger ist belegt; Abbruch."); return end
-    if type(InCombatLockdown) == "function" and InCombatLockdown() then
-        self.Print("Im Kampf wird nichts gelöscht."); return
-    end
     for _, item in ipairs(request.items) do
         if not self:SameSlot(item, self:ReadSlot(item.bag, item.slot)) then
             self.Print("Inventar geändert; Sicherheitsabbruch ohne Löschung.")
@@ -490,7 +514,8 @@ function BC:JobTick()
         return
     end
     if type(InCombatLockdown) == "function" and InCombatLockdown() then
-        self:StopJob("Kampf begonnen; Löschvorgang angehalten.")
+        -- Keep the selection and progress; never invoke a protected API
+        -- from OnUpdate or while fighting.
         return
     end
     if not CursorEmpty() then
@@ -502,7 +527,9 @@ function BC:JobTick()
         local old = job.waiting
         -- Read raw slot identity: a temporarily locked item must not count as deleted.
         if self:RawSlotStillMatches(old) then
-            if now - job.waitStart > 3 then self:StopJob("Löschung nicht bestätigt; Abbruch.") end
+            if now - job.waitStart > 3 then
+                self:StopJob("Löschung vom Client nicht bestätigt; Vorgang gestoppt. Keine weitere Löschung.")
+            end
             return
         end
         job.done = job.done + 1
@@ -544,7 +571,9 @@ function BC:HardwareDeleteNext()
         return
     end
     if type(InCombatLockdown) == "function" and InCombatLockdown() then
-        self:StopJob("Im Kampf nicht verfügbar."); return
+        self.Print("Im Kampf pausiert. Nach dem Kampf erneut auf 'Weiter löschen' klicken.")
+        if self.RefreshUI then self:RefreshUI() end
+        return
     end
     if not CursorEmpty() then self:StopJob("Mauszeiger ist belegt; Abbruch."); return end
     local item = job.items[job.index]
@@ -552,26 +581,64 @@ function BC:HardwareDeleteNext()
     if not self:SameSlot(item, self:ReadSlot(item.bag, item.slot)) then
         self:StopJob("Tascheninhalt verändert; Abbruch."); return
     end
-    local pickup = C_Container and C_Container.PickupContainerItem or PickupContainerItem
-    if type(pickup) ~= "function" or type(DeleteCursorItem) ~= "function" then
-        self:StopJob("Löschfunktion auf diesem Client nicht verfügbar."); return
+    -- Prefer the native Forever GUID deletion. It avoids putting an item
+    -- on the cursor, which is the main cause of stuck items and confusing
+    -- Blizzard confirmation windows in the old path. Still requires one
+    -- real hardware click per stack (C_Item.DeleteItem is restricted).
+    local guid = self:GetSlotGUID(item.bag, item.slot)
+    if guid and C_Item and type(C_Item.DeleteItem) == "function" then
+        if item.guid and guid ~= item.guid then
+            self:StopJob("Gegenstand im Taschenplatz verändert; Sicherheitsabbruch.")
+            return
+        end
+        local ok, err = pcall(C_Item.DeleteItem, guid)
+        if not ok then
+            self:StopJob("WoW hat die direkte Löschung blockiert: " .. tostring(err))
+            return
+        end
+        job.waiting = item
+        job.waitStart = GetTime()
+        job.nextAt = GetTime()
+        job.deleteMethod = "GUID"
+    else
+        -- Legacy fallback if the Forever GUID API is unavailable. Check both
+        -- cursor and source slot after the call: pcall(true) is NOT evidence
+        -- that Blizzard actually allowed DeleteCursorItem to run.
+        local pickup = C_Container and C_Container.PickupContainerItem or PickupContainerItem
+        if type(pickup) ~= "function" or type(DeleteCursorItem) ~= "function" then
+            self:StopJob("Keine sichere Löschfunktion auf diesem Client verfügbar.")
+            return
+        end
+        local ok, err = pcall(pickup, item.bag, item.slot)
+        if not ok then self:StopJob("Aufnehmen fehlgeschlagen: " .. tostring(err)); return end
+        local cursorType, cursorID = CursorInfo()
+        if cursorType ~= "item" or (cursorID and tonumber(cursorID) ~= item.id) then
+            if cursorType == "item" and (not cursorID or tonumber(cursorID) == item.id) then
+                pcall(pickup, item.bag, item.slot)
+            end
+            self:StopJob("Gegenstand am Mauszeiger nicht eindeutig; Abbruch.")
+            return
+        end
+        local deleted, message = pcall(DeleteCursorItem)
+        -- WoW may silently block this protected API without throwing a Lua
+        -- error. Never let a held item sit on the mouse cursor after Clean.
+        if CursorInfo() == "item" then
+            pcall(pickup, item.bag, item.slot)
+            local stillHeld = CursorInfo() == "item"
+            self:StopJob(stillHeld and
+                "Löschung blockiert. Gegenstand noch am Mauszeiger: bitte sicher in den ursprünglichen Taschenplatz zurücklegen." or
+                "WoW hat die Löschung blockiert. Gegenstand wurde zurückgelegt; keine weiteren Löschungen.")
+            return
+        end
+        if not deleted then
+            self:StopJob("WoW hat die Löschung abgelehnt: " .. tostring(message))
+            return
+        end
+        job.waiting = item
+        job.waitStart = GetTime()
+        job.nextAt = GetTime()
+        job.deleteMethod = "Cursor"
     end
-    local ok, err = pcall(pickup, item.bag, item.slot)
-    if not ok then self:StopJob("Aufnehmen fehlgeschlagen: " .. tostring(err)); return end
-    local cursorType, cursorID = CursorInfo()
-    if cursorType ~= "item" or (cursorID and tonumber(cursorID) ~= item.id) then
-        if cursorType == "item" then pcall(pickup, item.bag, item.slot) end
-        self:StopJob("Gegenstand am Mauszeiger nicht eindeutig; Abbruch."); return
-    end
-    local deleted, message = pcall(DeleteCursorItem)
-    if not deleted then
-        -- Do not clear the cursor blindly. Attempt to return the item to its original slot.
-        if CursorInfo() == "item" then pcall(pickup, item.bag, item.slot) end
-        self:StopJob("WoW hat die Löschung blockiert: " .. tostring(message)); return
-    end
-    job.waiting = item
-    job.waitStart = GetTime()
-    job.nextAt = GetTime() + 0.3
     self:RequestRefresh()
     if self.RefreshUI then self:RefreshUI() end
 end
@@ -605,7 +672,7 @@ SlashCmdList.BAGCLEANER = function(message)
         local elv = BC.GetElvBagFrame and BC:GetElvBagFrame()
         local active, mode = BC.GetActiveBagFrame and BC:GetActiveBagFrame()
         local titan = _G.TitanPlugins and _G.TitanPlugins.BagCleaner
-        BC.Print("Version 1.4.4 | UI=" .. tostring(BC.panel ~= nil)
+        BC.Print("Version 1.4.10 | UI=" .. tostring(BC.panel ~= nil)
             .. " | ElvUI=" .. tostring(BC:Loaded("ElvUI"))
             .. " | ElvUI-Tasche=" .. tostring(elv and elv:GetName() or "nicht gefunden")
             .. " | Tasche offen=" .. tostring(active ~= nil)
@@ -631,6 +698,8 @@ end
 
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
+eventFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
+eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 eventFrame:RegisterEvent("BAG_UPDATE")
 eventFrame:RegisterEvent("ITEM_LOCK_CHANGED")
 eventFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
@@ -644,7 +713,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1)
             if not ok then BC.Print("UI-Fehler: " .. tostring(err) .. " | bitte Screenshot sichern") end
         end
         if BC.RegisterTitan then BC:RegisterTitan() end
-        BC.Print("v1.4.4 geladen. Clean-Liste: Klick loeschen | Shortcut blacklisten | /clean status")
+        BC.Print("v1.4.10 geladen. Clean: 1 Stapel pro Klick (WoW-Forever-Vorgabe).")
         BC:RequestRefresh()
     elseif BC.db then
         BC:RequestRefresh()
